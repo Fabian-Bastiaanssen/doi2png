@@ -1,0 +1,294 @@
+#!/data/san/data1/users/fabian/miniforge/envs/doi/bin/python
+import io, re, sys
+from pathlib import Path
+import requests
+from ddgs import DDGS
+from PIL import Image, ImageDraw, ImageFont
+
+HEADERS = {"User-Agent": "DOICardGenerator/1.3 (mailto:researcher@example.org)"}
+
+import re
+from urllib.parse import unquote
+import requests
+
+HEADERS = {"User-Agent": "DOICardGenerator/1.4 (mailto:researcher@example.org)"}
+def _normalize_pii(raw_pii: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", unquote(raw_pii)).upper()
+
+def _extract_pii(raw: str) -> str | None:
+    decoded = unquote(raw)
+    m = re.search(r"(?:/fulltext/|/pii/)([A-Za-z0-9\-()%]+)", decoded, flags=re.IGNORECASE)
+    if m:
+        pii = _normalize_pii(m.group(1))
+        if re.fullmatch(r"[SB][A-Z0-9]{15,16}", pii):
+            return pii
+    m2 = re.search(r"\b([SB][0-9]{4}[A-Z0-9]{11,12})\b", decoded.upper())
+    return m2.group(1) if m2 else None
+
+def _resolve_pii_to_doi(pii: str, raw_url: str = "") -> str | None:
+    # 1. Crossref alternative-id exact/query match
+    try:
+        r = requests.get(
+            "https://api.crossref.org/works",
+            params={"query.alternative-id": pii, "rows": 5},
+            headers=HEADERS,
+            timeout=10,
+        )
+        if r.ok:
+            for item in r.json().get("message", {}).get("items", []):
+                alt_ids = [_normalize_pii(x) for x in item.get("alternative-id", [])]
+                if pii in alt_ids and item.get("DOI"):
+                    return item["DOI"].strip()
+    except Exception:
+        pass
+
+    # 2. Crossref general query with PII (catches PIIs stored in other fields/links)
+    try:
+        r = requests.get(
+            "https://api.crossref.org/works",
+            params={"query": pii, "rows": 5},
+            headers=HEADERS,
+            timeout=10,
+        )
+        if r.ok:
+            for item in r.json().get("message", {}).get("items", []):
+                alt_ids = [_normalize_pii(x) for x in item.get("alternative-id", [])]
+                if pii in alt_ids and item.get("DOI"):
+                    return item["DOI"].strip()
+    except Exception:
+        pass
+
+    # 3. OpenAlex search by PII
+    try:
+        r = requests.get(
+            "https://api.openalex.org/works",
+            params={"search": pii, "per-page": 5},
+            headers=HEADERS,
+            timeout=10,
+        )
+        if r.ok:
+            for item in r.json().get("results", []):
+                ids = item.get("ids") or {}
+                doi_url = item.get("doi") or ids.get("doi") or ""
+                # Verify via Crossref if OpenAlex returned a candidate
+                if doi_url:
+                    cand_doi = extract_doi(doi_url)
+                    cr = requests.get(f"https://api.crossref.org/works/{cand_doi}", headers=HEADERS, timeout=8)
+                    if cr.ok:
+                        alt_ids = [_normalize_pii(x) for x in cr.json().get("message", {}).get("alternative-id", [])]
+                        if not alt_ids or pii in alt_ids:
+                            return cand_doi
+    except Exception:
+        pass
+
+    # 4. Direct page scrape fallback (ScienceDirect & Cell)
+    for page_url in (
+        f"https://www.sciencedirect.com/science/article/pii/{pii}",
+        raw_url,
+    ):
+        if not page_url:
+            continue
+        try:
+            r = requests.get(page_url, headers=HEADERS, timeout=10)
+            if r.ok:
+                for pat in (
+                    r'name=["\']citation_doi["\'][^>]*content=["\']([^"\']+)["\']',
+                    r'content=["\']([^"\']+)["\'][^>]*name=["\']citation_doi["\']',
+                    r"https?://doi\.org/(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)",
+                    r'"doi"\s*:\s*"(10\.\d{4,9}/[^"]+)"',
+                ):
+                    m = re.search(pat, r.text, flags=re.I)
+                    if m:
+                        return extract_doi(m.group(1))
+        except Exception:
+            pass
+
+    return None
+
+def extract_doi(raw: str) -> str:
+    cleaned = unquote(raw.strip())
+
+    m = re.search(r"(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", cleaned)
+    if m:
+        doi = re.split(r"[?#]", m.group(1))[0].rstrip(".,;)")
+        return doi
+
+    pii = _extract_pii(cleaned)
+    if pii:
+        resolved = _resolve_pii_to_doi(pii, raw_url=raw.strip())
+        if resolved:
+            return resolved
+        raise ValueError(f"Extracted PII '{pii}' from '{raw}', but could not resolve a DOI.")
+
+    raise ValueError(f"Could not extract a valid DOI from: {raw}")
+
+def load_unicode_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    candidates = (
+        ["segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"]
+        if bold else
+        ["segoeui.ttf", "arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]
+    )
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size=size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+def wrap_by_pixels(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int) -> list[str]:
+    words = text.split()
+    lines, cur = [], ""
+    for w in words:
+        test = f"{cur} {w}".strip()
+        if draw.textlength(test, font=font) <= max_width or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+def _fit_box(img: Image.Image, box_h: int, max_w: int) -> Image.Image:
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return img.resize((box_h, box_h), Image.Resampling.LANCZOS)
+    scale = min(box_h / h, max_w / w)
+    return img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
+
+def fetch_logo_by_name(ddgs: DDGS, entity_name: str, max_results: int = 6) -> Image.Image | None:
+    if not entity_name or not entity_name.strip():
+        return None
+    query = f"{entity_name.strip()} logo"
+    try:
+        results = ddgs.images(query, max_results=max_results)
+    except Exception:
+        return None
+    for item in results:
+        url = item.get("image") or item.get("thumbnail")
+        if not url or ".svg" in url.lower():
+            continue
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=8)
+            if not r.ok or len(r.content) < 300:
+                continue
+            ctype = r.headers.get("Content-Type", "").lower()
+            if "svg" in ctype or "html" in ctype:
+                continue
+            img = Image.open(io.BytesIO(r.content)).convert("RGBA")
+            w, h = img.size
+            if min(w, h) < 24 or max(w / h, h / w) > 4.0:
+                continue
+            return img
+        except Exception:
+            continue
+    return None
+
+def get_source_and_publisher(doi: str, crossref_msg: dict) -> tuple[str, str]:
+    journal = (crossref_msg.get("container-title") or [""])[0].strip()
+    publisher = (crossref_msg.get("publisher") or "").strip()
+    try:
+        oa = requests.get(f"https://api.openalex.org/works/https://doi.org/{doi}", headers=HEADERS, timeout=8).json()
+        src = ((oa.get("primary_location") or {}).get("source")) or {}
+        if src.get("display_name"):
+            journal = src["display_name"].strip()
+        if src.get("host_organization_name"):
+            publisher = src["host_organization_name"].strip()
+    except Exception:
+        pass
+    return journal, publisher
+
+def build_card(raw_input: str) -> Path:
+    doi = extract_doi(raw_input)
+    cr = requests.get(f"https://api.crossref.org/works/{doi}", headers=HEADERS, timeout=10).json()["message"]
+
+    title = re.sub(r"\s+", " ", cr["title"][0]).strip()
+    journal, publisher = get_source_and_publisher(doi, cr)
+    year = (cr.get("published") or cr.get("published-online") or cr.get("created") or {}).get("date-parts", [[""]])[0][0]
+    authors = [f"{a.get('given', '')} {a.get('family', '')}".strip() for a in cr.get("author", []) if a.get("family") or a.get("given")]
+    author_str = ", ".join(authors)
+
+    ddgs = DDGS(timeout=10)
+    raw_journal_logo = fetch_logo_by_name(ddgs, journal)
+    raw_pub_logo = fetch_logo_by_name(ddgs, publisher) if publisher and publisher.lower() != journal.lower() else None
+
+    logo_h = 182
+    logo_max_w = 210
+    logos: list[Image.Image] = []
+    if raw_journal_logo:
+        logos.append(_fit_box(raw_journal_logo, logo_h, logo_max_w))
+    if raw_pub_logo:
+        logos.append(_fit_box(raw_pub_logo, logo_h, logo_max_w))
+    logos_total_w = sum(im.width for im in logos) + (22 * (len(logos) - 1) if len(logos) > 1 else 0)
+
+    n_auth = len(authors)
+    title_size = 42 if len(title) < 95 else (36 if len(title) < 160 else 32)
+    auth_size = 26 if n_auth <= 8 else (22 if n_auth <= 20 else 19)
+    meta_size = 24
+    W = 1400 if n_auth <= 15 else 1600
+    pad = 52
+
+    f_meta = load_unicode_font(meta_size, bold=True)
+    f_title = load_unicode_font(title_size, bold=True)
+    f_auth = load_unicode_font(auth_size, bold=False)
+    f_doi = load_unicode_font(21, bold=False)
+
+    dummy = ImageDraw.Draw(Image.new("RGB", (W, 100)))
+    meta_x = pad + (logos_total_w + 32 if logos else 0)
+    meta_max_w = W - pad - meta_x
+    body_max_w = W - pad * 2
+
+    meta_text = f"{journal}  •  {year}" if year else journal
+    if publisher and publisher.lower() not in journal.lower():
+        meta_text = f"{meta_text}  •  {publisher}" if year else f"{journal}  •  {publisher}"
+
+    meta_lines = wrap_by_pixels(dummy, meta_text, f_meta, meta_max_w)
+    title_lines = wrap_by_pixels(dummy, title, f_title, body_max_w)
+    auth_lines = wrap_by_pixels(dummy, author_str, f_auth, body_max_w)
+
+    meta_lh = int(meta_size * 1.35)
+    title_lh = int(title_size * 1.28)
+    auth_lh = int(auth_size * 1.38)
+    max_logo_actual_h = max((im.height for im in logos), default=0)
+    header_h = max(len(meta_lines) * meta_lh, max_logo_actual_h)
+
+    H = pad + header_h + 24 + len(title_lines) * title_lh + 22 + len(auth_lines) * auth_lh + 26 + 28 + pad
+
+    img = Image.new("RGBA", (W, H), "#FFFFFF")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 14, H], fill="#0F4C81")
+    draw.rectangle([0, 0, W - 1, H - 1], outline="#E2E8F0", width=2)
+
+    if logos:
+        x_cursor = pad
+        for im in logos:
+            y_logo = pad + (header_h - im.height) // 2
+            img.paste(im, (x_cursor, y_logo), im)
+            x_cursor += im.width + 22
+
+    y = pad + (header_h - len(meta_lines) * meta_lh) // 2
+    for line in meta_lines:
+        draw.text((meta_x, y), line, fill="#0F4C81", font=f_meta)
+        y += meta_lh
+
+    y = pad + header_h + 24
+    for line in title_lines:
+        draw.text((pad, y), line, fill="#0F172A", font=f_title)
+        y += title_lh
+
+    y += 22
+    for line in auth_lines:
+        draw.text((pad, y), line, fill="#334155", font=f_auth)
+        y += auth_lh
+
+    y += 24
+    draw.line([(pad, y - 10), (W - pad, y - 10)], fill="#E2E8F0", width=2)
+    draw.text((pad, y), f"https://doi.org/{doi}", fill="#64748B", font=f_doi)
+
+    out = Path(doi.replace("/", "_") + ".png")
+    img.convert("RGB").save(out, dpi=(300, 300))
+    return out
+
+if __name__ == "__main__":
+    out_path = build_card(sys.argv[1])
+    print(f"Saved {out_path}")
